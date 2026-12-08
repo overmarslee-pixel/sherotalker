@@ -1,0 +1,13 @@
+# Pinned to the exact versions this project was built and tested against.
+# Bumping these is not free: kokoro-onnx 0.6.x embeds the vocabulary in the
+# ONNX file, and misaki's zh G2P changed its call signature between 0.7 and 0.9.
+# The code handles both signatures, but pin anyway so behavior never drifts.
+kokoro-onnx==0.6.1
+misaki==0.9.4
+soundfile==0.14.0
+lameenc==1.9.0
+flask==3.1.3
+
+# onnxruntime and numpy are intentionally unpinned: pip picks the right wheel
+# for your CPU / Python version. Tested with onnxruntime 1.32.0, numpy 2.5.5
+# on macOS arm64 / CPython 3.12.
