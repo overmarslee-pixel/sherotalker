@@ -12,12 +12,14 @@ import io
 import json
 import os
 import re
+import subprocess
 import sys
 import threading
 import time
 import uuid
 import webbrowser
 from pathlib import Path
+from urllib.parse import urlparse
 
 from flask import Flask, request, Response, send_file, jsonify
 
@@ -58,6 +60,9 @@ DEFAULT_VOICE = "narrator"
 CHUNK_SECONDS = 60        # 每累计 60 秒音频就先编码落盘，避免长文本吃满内存
 SENTENCE_PAUSE = 0.18     # 句间停顿（秒）
 MAX_CHARS = 200000        # 单次最多字符数，防止误贴超长内容把机器拖死
+SPEED_MIN = 0.7           # 语速下限：低于 0.7 中文音质明显发闷
+SPEED_MAX = 1.4           # 语速上限：高于 1.4 咬字开始糊
+                          # 这两个值同时喂给接口校验、前端滑块和 README，改一处即三处对齐
 
 app = Flask(__name__)
 _engine = None
@@ -65,7 +70,7 @@ _engine_lock = threading.Lock()
 _synth_lock = threading.Lock()   # 同一时刻只允许一个合成任务（CPU/内存考虑）
 
 # 任务表：job_id -> {state, done, total, error, item}
-JUBS = {}
+JOBS = {}
 JOBS_LOCK = threading.Lock()
 
 
@@ -96,8 +101,6 @@ def download_models(items):
                 break
             except Exception as e:
                 print(f"{name} 失败：{e}", flush=True)
-                if target.exists():
-                    pass
                 time.sleep(2)
         else:
             raise RuntimeError(f"{name} 下载失败，请检查网络后重试")
@@ -229,9 +232,9 @@ def run_job(job_id, text, vkey, speed):
 
     def on_progress(done, total):
         with JOBS_LOCK:
-            if job_id in JUBS:
-                JUBS[job_id]["done"] = done
-                JUBS[job_id]["total"] = total
+            if job_id in JOBS:
+                JOBS[job_id]["done"] = done
+                JOBS[job_id]["total"] = total
 
     try:
         with _synth_lock:
@@ -254,22 +257,51 @@ def run_job(job_id, text, vkey, speed):
         items.insert(0, item)
         save_history(items)
         with JOBS_LOCK:
-            JUBS[job_id].update({"state": "done", "item": item})
+            job = JOBS.get(job_id)
+            if job is None:
+                # 任务记录已不在表里（正常不会发生，gc 已跳过 running）。
+                # 此时音频其实已经写进 history，说清楚比静默 KeyError 好排查。
+                print(f"任务 {job_id} 记录已失效，音频已写入 {filename}", flush=True)
+            else:
+                job.update({"state": "done", "item": item})
     except Exception as e:
         with JOBS_LOCK:
-            if job_id in JUBS:
-                JUBS[job_id].update({"state": "error", "error": str(e)})
+            if job_id in JOBS:
+                JOBS[job_id].update({"state": "error", "error": str(e)})
 
 
 def gc_jobs():
-    """清掉 10 分钟前的任务记录。"""
+    """清掉 10 分钟前的任务记录。
+
+    正在跑的任务一律不回收：它结束时还要往自己这条记录里写 done/error，
+    提前 pop 会让合成结束时抛 KeyError，前端永远等不到结果。
+    """
     cutoff = time.time() - 600
     with JOBS_LOCK:
-        for k in [k for k, v in JUBS.items() if v.get("_ts", 0) < cutoff]:
-            JUBS.pop(k, None)
+        for k in [k for k, v in JOBS.items()
+                  if v.get("state") != "running" and v.get("_ts", 0) < cutoff]:
+            JOBS.pop(k, None)
 
 
 # ---------- 接口 ----------
+
+def _reject_foreign():
+    """拒绝跨站调用：本机页面来的请求返回 None，其余返回 403 响应。
+
+    判据一：必须带自定义头 X-SheroTalker: 1。自定义头会迫使浏览器先发
+    OPTIONS 预检，而本服务不回应任何 CORS 头，预检必然失败；普通 HTML
+    表单又设不了自定义头。判据二：Origin 若存在必须是回环地址（同源
+    POST 现代浏览器也会带 Origin），双保险。
+    """
+    if request.headers.get("X-SheroTalker") != "1":
+        return jsonify({"error": "非法请求来源"}), 403
+    origin = request.headers.get("Origin")
+    if origin:
+        host = (urlparse(origin).hostname or "").lower()
+        if host not in ("127.0.0.1", "localhost", "::1"):
+            return jsonify({"error": "非法请求来源"}), 403
+    return None
+
 
 @app.route("/api/health")
 def api_health():
@@ -293,8 +325,8 @@ def api_tts():
         return jsonify({"error": f"文字过长（{len(text)} 字），单次上限 {MAX_CHARS} 字，请分段处理"}), 400
     if vkey not in VOICES:
         return jsonify({"error": "未知音色"}), 400
-    if not 0.5 <= speed <= 2.0:
-        return jsonify({"error": "语速需在 0.5 到 2.0 之间"}), 400
+    if not SPEED_MIN <= speed <= SPEED_MAX:
+        return jsonify({"error": f"语速需在 {SPEED_MIN} 到 {SPEED_MAX} 之间"}), 400
     miss = missing_models()
     if miss:
         return jsonify({"error": "模型文件缺失或损坏，请重新双击「首次安装」"}), 503
@@ -302,7 +334,7 @@ def api_tts():
     gc_jobs()
     job_id = uuid.uuid4().hex[:12]
     with JOBS_LOCK:
-        JUBS[job_id] = {"state": "running", "done": 0, "total": len(split_sentences(text)), "_ts": time.time()}
+        JOBS[job_id] = {"state": "running", "done": 0, "total": len(split_sentences(text)), "_ts": time.time()}
     threading.Thread(target=run_job, args=(job_id, text, vkey, speed), daemon=True).start()
     return jsonify({"job": job_id})
 
@@ -310,7 +342,7 @@ def api_tts():
 @app.route("/api/progress/<job_id>")
 def api_progress(job_id):
     with JOBS_LOCK:
-        j = JUBS.get(job_id)
+        j = JOBS.get(job_id)
         if not j:
             return jsonify({"state": "unknown"}), 404
         return jsonify({k: v for k, v in j.items() if not k.startswith("_")})
@@ -349,8 +381,12 @@ def api_audio(name):
 @app.route("/api/reveal", methods=["POST"])
 def api_reveal():
     """在访达里打开数据目录。"""
+    denied = _reject_foreign()
+    if denied:
+        return denied
     try:
-        os.system(f'open "{HISTORY}"')
+        # 不拼 shell 字符串：路径里有引号、空格都照常工作
+        subprocess.run(["open", str(HISTORY)], check=False)
         return jsonify({"ok": True})
     except Exception as e:
         return jsonify({"error": str(e)}), 500
@@ -359,6 +395,10 @@ def api_reveal():
 @app.route("/api/quit", methods=["POST"])
 def api_quit():
     """停止本地服务（等同于退出 SheroTalker）。"""
+    denied = _reject_foreign()
+    if denied:
+        return denied
+
     def _shutdown():
         time.sleep(0.5)
         print("收到退出指令，服务停止。", flush=True)
@@ -373,7 +413,9 @@ def index():
         f'<option value="{k}"{" selected" if k == DEFAULT_VOICE else ""}>{n}</option>'
         for k, (n, _) in VOICES.items()
     )
-    return PAGE.replace("{{VOICE_OPTIONS}}", voice_opts)
+    return (PAGE.replace("{{VOICE_OPTIONS}}", voice_opts)
+                .replace("{{SPEED_MIN}}", str(SPEED_MIN))
+                .replace("{{SPEED_MAX}}", str(SPEED_MAX)))
 
 
 # ---------- 界面 ----------
@@ -495,7 +537,7 @@ PAGE = r'''<!DOCTYPE html>
       <div>
         <label>语速</label>
         <div class="slider">
-          <input type="range" id="speed" min="0.7" max="1.4" step="0.05" value="1.0">
+          <input type="range" id="speed" min="{{SPEED_MIN}}" max="{{SPEED_MAX}}" step="0.05" value="1.0">
           <span class="val" id="speedVal">1.00x</span>
         </div>
       </div>
@@ -592,8 +634,19 @@ async function del(id) {
   refreshHistory();
 }
 
+const LOCAL_HEADER = {'X-SheroTalker': '1'};
+
 async function reveal() {
-  await fetch('/api/reveal', {method:'POST'});
+  try { await fetch('/api/reveal', {method:'POST', headers: LOCAL_HEADER}); } catch (e) {}
+}
+
+async function quitApp() {
+  if (!confirm('退出 SheroTalker？服务会停止，本页随后失效。')) return;
+  try { await fetch('/api/quit', {method:'POST', headers: LOCAL_HEADER}); } catch (e) {}
+  document.body.innerHTML =
+    '<p style="max-width:640px;margin:0 auto;padding:64px 16px;text-align:center;' +
+    'font-size:14px;line-height:1.9;color:#7A7A72">SheroTalker 已退出。<br>' +
+    '下次双击应用图标即可重新启动。</p>';
 }
 
 async function run() {
