@@ -1,0 +1,27 @@
+# virtualenvs
+.venv/
+venv/
+env/
+
+# downloaded model weights (fetched by install.command)
+models/
+*.onnx
+*.bin
+
+# generated audio and indexes
+history/
+logs/
+
+# build output
+SheroTalker.app/
+AppIcon.iconset/
+*.icns
+
+# python
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# macOS
+.DS_Store
+._*
